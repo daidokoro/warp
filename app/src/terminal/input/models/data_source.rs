@@ -17,10 +17,12 @@ use warpui::ui_components::button::ButtonVariant;
 use warpui::ui_components::components::{Coords, UiComponent, UiComponentStyles};
 use warpui::{AppContext, Element, Entity, EntityId, SingletonEntity as _};
 
+use crate::ai::agent::api::local_ollama_models;
 use crate::ai::llms::{
     is_using_api_key_for_provider, DisableReason, LLMId, LLMInfo, LLMPreferences, LLMProvider,
     LLMSpec,
 };
+use crate::settings::LocalAgentSettings;
 use crate::auth::AuthStateProvider;
 use crate::features::FeatureFlag;
 use crate::search::data_source::{Query, QueryFilter, QueryResult};
@@ -149,6 +151,22 @@ impl SyncDataSource for ModelSelectorDataSource {
         let llm_preferences = LLMPreferences::as_ref(app);
         let is_full_terminal = query.filters.contains(&QueryFilter::FullTerminalUseModels);
 
+        // When the local Ollama agent is active, replace the picker with the
+        // list of locally-installed models. Cloud choices won't be used since
+        // requests are routed through the local bridge, so showing them would
+        // mislead. The cache is refreshed in the background so the next open
+        // sees any newly-pulled models.
+        let local_agent_settings = LocalAgentSettings::as_ref(app);
+        if !is_full_terminal && *local_agent_settings.enabled {
+            local_ollama_models::refresh_in_background();
+            let configured_model: &str = &local_agent_settings.model;
+            return Ok(build_ollama_results(
+                query.text.trim().to_lowercase().as_str(),
+                configured_model,
+                app,
+            ));
+        }
+
         let active_llm_id = if is_full_terminal {
             llm_preferences
                 .get_active_cli_agent_model(app, Some(self.terminal_view_id))
@@ -199,6 +217,92 @@ impl SyncDataSource for ModelSelectorDataSource {
             })
             .collect())
     }
+}
+
+/// LLMId prefix for synthetic local-provider choices. Stripping the prefix
+/// gives `<provider>:<model_name>`; the model_name part is what
+/// `LocalAgentSettings.model` stores and what the bridge passes to the
+/// underlying client.
+pub const OLLAMA_LLM_ID_PREFIX: &str = "ollama:";
+pub const GEMINI_LLM_ID_PREFIX: &str = "gemini:";
+/// Single prefix the input handler matches against to detect any local-agent
+/// id and route the selection through `LocalAgentSettings` rather than
+/// `LLMPreferences`. Each provider-specific prefix begins with this string.
+pub const LOCAL_LLM_ID_PREFIXES: &[&str] = &[OLLAMA_LLM_ID_PREFIX, GEMINI_LLM_ID_PREFIX];
+
+fn build_local_llm_info(cached: &local_ollama_models::CachedModel) -> LLMInfo {
+    let (prefix, provider) = match cached.provider {
+        local_ollama_models::CachedProvider::Ollama => (OLLAMA_LLM_ID_PREFIX, LLMProvider::Ollama),
+        local_ollama_models::CachedProvider::Gemini => {
+            (GEMINI_LLM_ID_PREFIX, LLMProvider::LocalGemini)
+        }
+    };
+    LLMInfo {
+        display_name: cached.name.clone(),
+        base_model_name: cached.name.clone(),
+        id: LLMId::from(format!("{prefix}{}", cached.name)),
+        reasoning_level: None,
+        usage_metadata: crate::ai::llms::LLMUsageMetadata {
+            request_multiplier: 0,
+            credit_multiplier: None,
+        },
+        description: Some("local".to_string()),
+        disable_reason: None,
+        vision_supported: false,
+        spec: None,
+        provider,
+        host_configs: std::collections::HashMap::new(),
+        discount_percentage: None,
+        context_window: crate::ai::llms::LLMContextWindow::default(),
+    }
+}
+
+fn build_ollama_results(
+    query_text: &str,
+    configured_model: &str,
+    app: &AppContext,
+) -> Vec<QueryResult<AcceptModel>> {
+    let cached = local_ollama_models::cached_models();
+    // The active prefix matches the provider of the first cached model
+    // (which mirrors what's currently configured). If the cache is empty,
+    // we conservatively assume Ollama and let the picker show no entries —
+    // the user will see an empty list, prompting them to refresh / verify
+    // their config.
+    let active_prefix = cached
+        .first()
+        .map(|m| match m.provider {
+            local_ollama_models::CachedProvider::Ollama => OLLAMA_LLM_ID_PREFIX,
+            local_ollama_models::CachedProvider::Gemini => GEMINI_LLM_ID_PREFIX,
+        })
+        .unwrap_or(OLLAMA_LLM_ID_PREFIX);
+    let active_id = LLMId::from(format!("{active_prefix}{configured_model}"));
+
+    let infos: Vec<LLMInfo> = cached.iter().map(build_local_llm_info).collect();
+
+    if query_text.is_empty() {
+        return infos
+            .iter()
+            .map(|llm| QueryResult::from(ModelSearchItem::new(llm, &active_id, app)))
+            .collect();
+    }
+
+    infos
+        .iter()
+        .filter_map(|llm| {
+            let match_result = match_indices_case_insensitive(
+                llm.display_name.to_lowercase().as_str(),
+                query_text,
+            )?;
+            if query_text.len() > 1 && match_result.score < 10 {
+                return None;
+            }
+            Some(QueryResult::from(
+                ModelSearchItem::new(llm, &active_id, app)
+                    .with_name_match_result(Some(match_result.clone()))
+                    .with_score(OrderedFloat(match_result.score as f64)),
+            ))
+        })
+        .collect()
 }
 
 impl Entity for ModelSelectorDataSource {

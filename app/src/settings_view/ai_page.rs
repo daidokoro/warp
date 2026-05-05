@@ -28,9 +28,9 @@ use crate::settings::{
     AgentModeCommandExecutionPredicate, AgentModeQuerySuggestionsEnabled, AwsBedrockAutoLogin,
     AwsBedrockCredentialsEnabled, CanUseWarpCreditsWithByok, CodeSettings, CodebaseContextEnabled,
     FileBasedMcpEnabled, GitOperationsAutogenEnabled, IncludeAgentCommandsInHistory,
-    IntelligentAutosuggestionsEnabled, MemoryEnabled, NLDInTerminalEnabled,
-    NaturalLanguageAutosuggestionsEnabled, OrchestrationEnabled, RuleSuggestionsEnabled,
-    SharedBlockTitleGenerationEnabled, ShouldRenderCLIAgentToolbar,
+    IntelligentAutosuggestionsEnabled, LocalAgentEnabled, LocalAgentSettings, MemoryEnabled,
+    NLDInTerminalEnabled, NaturalLanguageAutosuggestionsEnabled, OrchestrationEnabled,
+    RuleSuggestionsEnabled, SharedBlockTitleGenerationEnabled, ShouldRenderCLIAgentToolbar,
     ShouldRenderUseAgentToolbarForUserCommands, ShouldShowOzUpdatesInZeroState, ShowAgentTips,
     ShowConversationHistory, ShowHintText, ThinkingDisplayMode, VoiceInputEnabled,
     WarpDriveContextEnabled,
@@ -1469,6 +1469,7 @@ impl AISettingsPageView {
             None => {
                 // Full page: all widgets (legacy behavior)
                 widgets.push(Box::new(GlobalAIWidget::default()));
+                widgets.push(Box::new(LocalAgentWidget::default()));
                 if !FeatureFlag::UsageBasedPricing.is_enabled() {
                     widgets.push(Box::new(UsageWidget::default()));
                 }
@@ -1520,6 +1521,7 @@ impl AISettingsPageView {
             Some(AISubpage::WarpAgent) => {
                 // Oz page: global toggle + Active AI + Input + Other
                 widgets.push(Box::new(GlobalAIWidget::default()));
+                widgets.push(Box::new(LocalAgentWidget::default()));
                 if ai_settings
                     .intelligent_autosuggestions_enabled_internal
                     .is_supported_on_current_platform()
@@ -2278,6 +2280,7 @@ pub enum AISettingsPageAction {
         pattern: String,
         agent: Option<CLIAgent>,
     },
+    ToggleLocalAgent,
 }
 
 impl From<&AISettingsPageAction> for LoginGatedFeature {
@@ -2980,6 +2983,12 @@ impl TypedActionView for AISettingsPageView {
                 });
                 ctx.notify();
             }
+            AISettingsPageAction::ToggleLocalAgent => {
+                LocalAgentSettings::handle(ctx).update(ctx, |settings, ctx| {
+                    report_if_error!(settings.enabled.toggle_and_save_value(ctx));
+                });
+                ctx.notify();
+            }
             #[cfg(feature = "local_fs")]
             AISettingsPageAction::SetConversationLayout(layout) => {
                 crate::util::file::external_editor::EditorSettings::handle(ctx).update(
@@ -3264,9 +3273,10 @@ impl SettingsWidget for GlobalAIWidget {
         let is_ai_disabled_due_to_remote_session_org_policy =
             AISettings::as_ref(app).is_ai_disabled_due_to_remote_session_org_policy(app);
 
-        let is_anonymous = AuthStateProvider::as_ref(app)
-            .get()
-            .is_anonymous_or_logged_out();
+        // Local-only build: never present the "create an account" CTA. The
+        // toggle path below renders unconditionally.
+        let is_anonymous = false;
+        let _ = AuthStateProvider::as_ref(app);
 
         let mut row = Flex::row()
             .with_main_axis_size(MainAxisSize::Max)
@@ -4947,6 +4957,57 @@ impl AgentsWidget {
 
         Container::new(Flex::column().with_children(vec![selector, items]).finish())
             .with_margin_bottom(8.)
+            .finish()
+    }
+}
+
+#[derive(Default)]
+struct LocalAgentWidget {
+    enabled_toggle: SwitchStateHandle,
+}
+
+impl SettingsWidget for LocalAgentWidget {
+    type View = AISettingsPageView;
+
+    fn search_terms(&self) -> &str {
+        "local agent ollama offline self-hosted llm model"
+    }
+
+    fn render(
+        &self,
+        view: &Self::View,
+        appearance: &Appearance,
+        app: &AppContext,
+    ) -> Box<dyn Element> {
+        let local_agent_settings = LocalAgentSettings::as_ref(app);
+        let header = build_sub_header(appearance, "Local Agent", None)
+            .with_padding_bottom(HEADER_PADDING)
+            .finish();
+
+        let description = render_ai_setting_description(
+            "Route agent requests to a local provider (Ollama or Gemini) instead of Warp's cloud. \
+             Pick a model with /model. To switch provider or set the Gemini API key, \
+             edit settings.toml under [agents.warp_agent.local_agent]: set provider = \"ollama\" \
+             or \"gemini\" and (for Gemini) gemini_api_key.",
+            true,
+            app,
+        );
+
+        let toggle_row = render_ai_setting_toggle::<LocalAgentEnabled>(
+            "Use local Ollama agent",
+            AISettingsPageAction::ToggleLocalAgent,
+            *local_agent_settings.enabled,
+            true,
+            self.enabled_toggle.clone(),
+            &view.local_only_icon_tooltip_states,
+            app,
+        );
+
+        Flex::column()
+            .with_child(render_separator(appearance))
+            .with_child(header)
+            .with_child(Container::new(description).with_margin_bottom(8.).finish())
+            .with_child(toggle_row)
             .finish()
     }
 }

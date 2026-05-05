@@ -12266,15 +12266,9 @@ impl Workspace {
         }
     }
 
-    fn open_require_login_modal(&mut self, variant: AuthViewVariant, ctx: &mut ViewContext<Self>) {
-        self.require_login_modal.update(ctx, |modal, ctx| {
-            modal.set_variant(ctx, variant);
-        });
-
-        self.close_all_overlays(ctx);
-        self.current_workspace_state.is_require_login_modal_open = true;
-        ctx.focus(&self.require_login_modal);
-        ctx.notify();
+    fn open_require_login_modal(&mut self, _variant: AuthViewVariant, _ctx: &mut ViewContext<Self>) {
+        // Local-only build: the "this requires sign-in" modal never opens.
+        // Anywhere in the app that asks the user to log in silently no-ops.
     }
 
     fn open_auth_override_warning_modal(

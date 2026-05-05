@@ -188,7 +188,7 @@ use crate::{
     settings::{
         AISettings, AISettingsChangedEvent, AliasExpansionSettings, AppEditorSettings,
         AppEditorSettingsChangedEvent, InputModeSettings, InputSettings, InputSettingsChangedEvent,
-        MAX_TIMES_TO_SHOW_AUTOSUGGESTION_HINT,
+        LocalAgentSettings, MAX_TIMES_TO_SHOW_AUTOSUGGESTION_HINT,
     },
     settings_view::{flags, SettingsSection},
     terminal::view::inline_banner::{PromptSuggestionsEvent, PromptSuggestionsView},
@@ -3965,17 +3965,49 @@ impl Input {
 
                 match selected_tab {
                     InlineModelSelectorTab::BaseAgent => {
-                        LLMPreferences::handle(ctx).update(ctx, |preferences, ctx| {
-                            preferences.update_preferred_agent_mode_llm(
-                                id,
-                                self.terminal_view_id,
-                                ctx,
-                            );
-                        });
-                        if *set_as_default {
-                            AIExecutionProfilesModel::handle(ctx).update(ctx, |profiles, ctx| {
-                                profiles.set_base_model(profile_id, Some(id.clone()), ctx);
+                        // Synthetic local-provider choices are surfaced when the
+                        // local agent backend is active. Persist to
+                        // LocalAgentSettings (the bridge reads it on each
+                        // request) and skip the normal LLMPreferences path —
+                        // the cloud preference doesn't know about this id.
+                        let local_match = if let Some(model_name) = id
+                            .as_str()
+                            .strip_prefix(crate::terminal::input::models::OLLAMA_LLM_ID_PREFIX)
+                        {
+                            Some(("ollama".to_string(), model_name.to_string()))
+                        } else {
+                            id.as_str()
+                                .strip_prefix(
+                                    crate::terminal::input::models::GEMINI_LLM_ID_PREFIX,
+                                )
+                                .map(|m| ("gemini".to_string(), m.to_string()))
+                        };
+                        if let Some((provider, model_name)) = local_match {
+                            LocalAgentSettings::handle(ctx).update(ctx, |settings, ctx| {
+                                if let Err(e) = settings.model.set_value(model_name, ctx) {
+                                    log::warn!(
+                                        "local_agent: failed to persist selected local model: {e}"
+                                    );
+                                }
+                                if let Err(e) = settings.provider.set_value(provider, ctx) {
+                                    log::warn!(
+                                        "local_agent: failed to persist selected provider: {e}"
+                                    );
+                                }
                             });
+                        } else {
+                            LLMPreferences::handle(ctx).update(ctx, |preferences, ctx| {
+                                preferences.update_preferred_agent_mode_llm(
+                                    id,
+                                    self.terminal_view_id,
+                                    ctx,
+                                );
+                            });
+                            if *set_as_default {
+                                AIExecutionProfilesModel::handle(ctx).update(ctx, |profiles, ctx| {
+                                    profiles.set_base_model(profile_id, Some(id.clone()), ctx);
+                                });
+                            }
                         }
                     }
                     InlineModelSelectorTab::FullTerminalUse => {
