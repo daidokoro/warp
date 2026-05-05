@@ -106,6 +106,14 @@ pub enum LLMProvider {
     Anthropic,
     Google,
     Xai,
+    // Local Ollama-hosted model. Synthesized client-side when the local
+    // agent backend is active — never returned by the cloud API.
+    Ollama,
+    // Local-bridge Gemini provider. Like `Ollama`, synthesized client-side
+    // and never returned by the cloud API. Distinct from `Google` so the
+    // picker can route selections through the local bridge rather than
+    // Warp's cloud Google integration.
+    LocalGemini,
     Unknown,
 }
 
@@ -117,6 +125,8 @@ impl LLMProvider {
             LLMProvider::Anthropic => Some(Icon::ClaudeLogo),
             LLMProvider::Google => Some(Icon::GeminiLogo),
             LLMProvider::Xai => None,
+            LLMProvider::Ollama => Some(Icon::Oz),
+            LLMProvider::LocalGemini => Some(Icon::GeminiLogo),
             LLMProvider::Unknown => None,
         }
     }
@@ -557,6 +567,13 @@ pub struct LLMPreferences {
 impl LLMPreferences {
     pub fn new(ctx: &mut ModelContext<Self>) -> Self {
         let models_by_feature = get_cached_models(ctx).unwrap_or_default();
+
+        // If the user has the local Ollama backend enabled, kick a background
+        // refresh of the installed-models list so the `/model` picker has
+        // entries to show on first open.
+        if *crate::settings::LocalAgentSettings::as_ref(ctx).enabled {
+            crate::ai::agent::api::local_ollama_models::refresh_in_background();
+        }
 
         ctx.subscribe_to_model(&NetworkStatus::handle(ctx), |me, event, ctx| {
             if let NetworkStatusEvent::NetworkStatusChanged {

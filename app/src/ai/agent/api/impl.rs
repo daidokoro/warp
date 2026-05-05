@@ -7,13 +7,229 @@ use warp_multi_agent_api as api;
 
 use crate::server::server_api::ServerApi;
 
+use super::local_bridge::{generate_local_agent_output, LocalAgentBridgeConfig};
 use super::{convert_to::convert_input, ConvertToAPITypeError, RequestParams, ResponseStream};
+
+/// Env var the user sets to opt in to the local Ollama backend.
+/// When unset, we fall back to the on-disk config file.
+const LOCAL_AGENT_MODEL_ENV: &str = "WARP_LOCAL_AGENT_OLLAMA_MODEL";
+/// Optional override for the Ollama base URL (default `http://localhost:11434`).
+const LOCAL_AGENT_BASE_URL_ENV: &str = "WARP_LOCAL_AGENT_OLLAMA_BASE_URL";
+
+/// File-based config, read from `{warp_data_dir}/local_agent.toml`. Lets users
+/// opt in without setting env vars.
+///
+/// ```toml
+/// enabled = true
+/// provider = "ollama"   # or "gemini"
+/// model = "llama3.1"
+/// base_url = "http://localhost:11434"   # optional
+/// gemini_api_key = "..."                # required when provider = "gemini"
+/// ```
+#[derive(Debug, Default, serde::Deserialize)]
+struct LocalAgentFileConfig {
+    #[serde(default)]
+    enabled: bool,
+    provider: Option<String>,
+    model: Option<String>,
+    base_url: Option<String>,
+    gemini_api_key: Option<String>,
+}
+
+fn local_agent_config_path() -> std::path::PathBuf {
+    warp_core::paths::data_dir().join("local_agent.toml")
+}
+
+/// Path to Warp's main `settings.toml` (the same file the "Open settings file"
+/// button opens). The local-agent settings group writes here under
+/// `agents.warp_agent.local_agent.*`.
+fn warp_settings_toml_path() -> std::path::PathBuf {
+    warp_core::paths::config_local_dir().join("settings.toml")
+}
+
+/// Read the local-agent stanza out of Warp's main settings.toml. Returns
+/// None if the file isn't there, can't be parsed, or has no relevant entries.
+fn load_from_warp_settings() -> Option<LocalAgentBridgeConfig> {
+    let path = warp_settings_toml_path();
+    let text = std::fs::read_to_string(&path).ok()?;
+    let parsed: toml::Value = match text.parse() {
+        Ok(v) => v,
+        Err(e) => {
+            log::warn!(
+                "local_agent: settings.toml at {} failed to parse: {e}",
+                path.display()
+            );
+            return None;
+        }
+    };
+    let stanza = parsed
+        .get("agents")?
+        .get("warp_agent")?
+        .get("local_agent")?
+        .as_table()?;
+    let enabled = stanza
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !enabled {
+        return None;
+    }
+    let model = stanza
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_default();
+    if model.trim().is_empty() {
+        log::warn!("local_agent: settings.toml has enabled=true but model is empty");
+        return None;
+    }
+    let base_url = stanza
+        .get("base_url")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .filter(|s| !s.trim().is_empty());
+    let provider = stanza
+        .get("provider")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| "ollama".to_string());
+    let api_key = stanza
+        .get("gemini_api_key")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .filter(|s| !s.trim().is_empty());
+    Some(LocalAgentBridgeConfig {
+        provider,
+        model,
+        base_url,
+        api_key,
+    })
+}
+
+const LOCAL_AGENT_CONFIG_TEMPLATE: &str = "# Local Agent (Ollama) configuration.\n\
+# Set `enabled = true` and pick a model to route the Warp agent panel\n\
+# through your local Ollama install instead of Warp's cloud.\n\
+\n\
+enabled = false\n\
+\n\
+# Any model your Ollama install has pulled. Tool calling works best with\n\
+# llama3.1+, qwen2.5+, or mistral. Pull one first: `ollama pull llama3.1`.\n\
+model = \"llama3.1\"\n\
+\n\
+# Optional: where Ollama is listening. Default is http://localhost:11434.\n\
+# base_url = \"http://localhost:11434\"\n";
+
+/// Write a default config file (disabled) so users can find and edit it.
+/// Only called when the config doesn't already exist. Best-effort — never
+/// blocks the agent path on failure.
+fn ensure_default_config() {
+    let path = local_agent_config_path();
+    if path.exists() {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            log::warn!(
+                "local_agent: failed to create config dir {}: {e}",
+                parent.display()
+            );
+            return;
+        }
+    }
+    if let Err(e) = std::fs::write(&path, LOCAL_AGENT_CONFIG_TEMPLATE) {
+        log::warn!(
+            "local_agent: failed to write default config {}: {e}",
+            path.display()
+        );
+    } else {
+        log::info!(
+            "local_agent: wrote default config at {}; edit it to enable the local backend",
+            path.display()
+        );
+    }
+}
+
+fn load_local_agent_config() -> Option<LocalAgentBridgeConfig> {
+    // Env wins outright when set — easy temporary override during testing.
+    if let Ok(model) = std::env::var(LOCAL_AGENT_MODEL_ENV) {
+        let model = model.trim();
+        if !model.is_empty() {
+            let base_url = std::env::var(LOCAL_AGENT_BASE_URL_ENV).ok();
+            return Some(LocalAgentBridgeConfig {
+                provider: "ollama".to_string(),
+                model: model.to_string(),
+                base_url,
+                api_key: None,
+            });
+        }
+    }
+
+    // Warp's main settings.toml — the source of truth for the in-app UI
+    // panel. Wins over the legacy `local_agent.toml` so that toggling in
+    // the UI is the canonical way to enable / disable the local backend.
+    if let Some(cfg) = load_from_warp_settings() {
+        return Some(cfg);
+    }
+
+    let path = local_agent_config_path();
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(_) => {
+            // No config yet — write a default and return None so we fall
+            // through to the cloud path. The user has a file to edit on
+            // their next launch.
+            ensure_default_config();
+            return None;
+        }
+    };
+    let parsed: LocalAgentFileConfig = match toml::from_str(&text) {
+        Ok(c) => c,
+        Err(e) => {
+            log::warn!(
+                "local_agent: ignoring malformed config {}: {e}",
+                path.display()
+            );
+            return None;
+        }
+    };
+    if !parsed.enabled {
+        return None;
+    }
+    let model = parsed.model.unwrap_or_default();
+    if model.trim().is_empty() {
+        log::warn!(
+            "local_agent: config at {} is enabled but has no `model = \"...\"`; ignoring",
+            path.display()
+        );
+        return None;
+    }
+    Some(LocalAgentBridgeConfig {
+        provider: parsed.provider.unwrap_or_else(|| "ollama".to_string()),
+        model,
+        base_url: parsed.base_url,
+        api_key: parsed.gemini_api_key.filter(|s| !s.trim().is_empty()),
+    })
+}
 
 pub async fn generate_multi_agent_output(
     server_api: Arc<ServerApi>,
     mut params: RequestParams,
     cancellation_rx: futures::channel::oneshot::Receiver<()>,
 ) -> Result<ResponseStream, ConvertToAPITypeError> {
+    // Opt-in local backend (Ollama). Set WARP_LOCAL_AGENT_OLLAMA_MODEL to route
+    // here; otherwise fall through to the existing cloud path.
+    if let Some(local_cfg) = load_local_agent_config() {
+        let stream = generate_local_agent_output(params, cancellation_rx, local_cfg).await;
+        return match stream {
+            Ok(s) => Ok(s),
+            Err(e) => {
+                let (tx, rx) = async_channel::unbounded();
+                let _ = tx.send(Err(Arc::new(e))).await;
+                Ok(Box::pin(rx))
+            }
+        };
+    }
+
     let supported_tools = params
         .supported_tools_override
         .take()
