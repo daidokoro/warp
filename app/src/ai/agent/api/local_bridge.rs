@@ -65,6 +65,10 @@ pub struct LocalAgentBridgeConfig {
     /// API key for cloud-style providers (currently only Gemini). Ignored
     /// when `provider == "ollama"`.
     pub api_key: Option<String>,
+    /// Active agent definition id (filename stem within
+    /// `.claude/agents/`). When non-empty, the bridge prepends that
+    /// agent's body to the system prompt and honors its `model` override.
+    pub active_agent: String,
 }
 
 /// Thin wrapper around the two supported local providers. Centralizes the
@@ -273,11 +277,39 @@ pub async fn generate_local_agent_output(
     cancellation_rx: futures::channel::oneshot::Receiver<()>,
     cfg: LocalAgentBridgeConfig,
 ) -> Result<ResponseStream, AIApiError> {
+    // If the user picked an agent and that agent's frontmatter declares a
+    // `model`, the agent's choice overrides the user's configured model for
+    // any conversation that starts with this agent active. Resolve before
+    // building the client so we use the right backend.
+    let session_cwd_for_agent = extract_latest_cwd(&params);
+    let agents = super::local_agents::discover_agents(
+        session_cwd_for_agent.as_deref().map(std::path::Path::new),
+    );
+    let active_agent = if cfg.active_agent.trim().is_empty() {
+        None
+    } else {
+        super::local_agents::find_agent(&agents, cfg.active_agent.trim())
+    };
+    let mut cfg = cfg;
+    if let Some(agent) = active_agent.as_ref() {
+        if let Some(m) = agent.model.as_deref() {
+            log::info!(
+                "local_agent: agent '{}' overrides model -> {m}",
+                agent.id
+            );
+            cfg.model = m.to_string();
+        }
+    }
+
     let client = LocalAgentClient::from_config(&cfg)?;
     log::info!(
-        "local_agent: using {} provider with model={}",
+        "local_agent: using {} provider with model={}{}",
         client.provider_label(),
-        cfg.model
+        cfg.model,
+        active_agent
+            .as_ref()
+            .map(|a| format!(" agent={}", a.id))
+            .unwrap_or_default()
     );
 
     let conversation_id = params
@@ -333,6 +365,7 @@ pub async fn generate_local_agent_output(
                 session_cwd.as_deref(),
                 &skills,
                 supports_vision(&cfg.provider, &cfg.model),
+                active_agent.as_ref(),
             ) {
                 state.history.push(ChatMessage::system(prompt));
             }
@@ -406,6 +439,20 @@ pub async fn generate_local_agent_output(
             state.task_created = true;
         }
 
+        // Emit an agent-active badge as the first chunk of the first
+        // assistant message in this stream. Makes it visually obvious which
+        // persona + model is responding, especially when the conversation
+        // history is long. Only emitted on the first inline turn — subsequent
+        // tool-result loops are part of the same logical reply.
+        let agent_badge: Option<String> = active_agent.as_ref().map(|agent| {
+            format!(
+                "_🤖 Agent: **{}** · Model: `{}`_\n\n",
+                agent.name,
+                cfg.model,
+            )
+        });
+        let mut emitted_badge = false;
+
         for _ in 0..MAX_INLINE_TURNS {
             // Fresh assistant message for this turn.
             let message_id = Uuid::new_v4().to_string();
@@ -414,6 +461,18 @@ pub async fn generate_local_agent_output(
                 &message_id,
                 &request_id,
             ));
+
+            if !emitted_badge {
+                if let Some(badge) = agent_badge.as_deref() {
+                    yield Ok(make_append_event(
+                        &state.task_id,
+                        &message_id,
+                        &request_id,
+                        badge.to_string(),
+                    ));
+                }
+                emitted_badge = true;
+            }
 
             let provider_label = client.provider_label();
             log::info!(
@@ -474,6 +533,24 @@ pub async fn generate_local_agent_output(
                     "local_agent: turn complete — assistant_text_bytes={} (saving)",
                     turn_text.len()
                 );
+                // If the model returned nothing — common with bad model
+                // names, transient backend errors, or safety filters —
+                // surface a visible placeholder so the user knows the
+                // call completed (vs. just hanging silently).
+                if turn_text.is_empty() {
+                    let placeholder = format!(
+                        "_(no response from `{}`. The model returned an empty stream — \
+                         check the model name and provider health.)_",
+                        cfg.model
+                    );
+                    yield Ok(make_append_event(
+                        &state.task_id,
+                        &message_id,
+                        &request_id,
+                        placeholder.clone(),
+                    ));
+                    turn_text = placeholder;
+                }
                 state.history.push(ChatMessage::assistant(turn_text));
                 save_conversation(&conversation_id, &state);
                 yield Ok(make_finished_done_event());
@@ -1562,6 +1639,7 @@ fn build_system_prompt(
     session_cwd: Option<&str>,
     skills: &[SkillSummary],
     vision_supported: bool,
+    active_agent: Option<&super::local_agents::AgentDefinition>,
 ) -> Option<String> {
     let cwd_string = session_cwd
         .map(str::to_string)
@@ -1576,7 +1654,19 @@ fn build_system_prompt(
         ""
     };
 
-    let mut prompt = format!(
+    // Agent persona prefix. The body of the agent's markdown file establishes
+    // role / personality / responsibilities; it goes first so it sets the
+    // tone before our tool-scaffolding instructions.
+    let mut prompt = String::new();
+    if let Some(agent) = active_agent {
+        let body = super::local_agents::read_agent_body(agent);
+        if !body.is_empty() {
+            prompt.push_str(&body);
+            prompt.push_str("\n\n---\n\n");
+        }
+    }
+
+    prompt.push_str(&format!(
         "You are Warp's local agent, running offline against a local model. \
          The user is working in a terminal on {os} with current directory `{cwd_string}`.\n\
          \n\
@@ -1600,7 +1690,7 @@ fn build_system_prompt(
          one exists.\n\
          \n\
          Be concise."
-    );
+    ));
 
     // Inject project context if we resolved a real cwd. Best-effort: any
     // failure is silently elided so we don't disrupt the agent path.

@@ -2,6 +2,7 @@ pub(crate) mod convert_conversation;
 mod convert_from;
 mod convert_to;
 mod r#impl;
+pub(crate) mod local_agents;
 mod local_bridge;
 pub(crate) mod local_ollama_models;
 mod local_skills;

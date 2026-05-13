@@ -228,6 +228,12 @@ pub struct AgentInputFooter {
     // Fast-forward (auto-approve) toggle button shown in the agent view footer.
     fast_forward_button: ViewHandle<ActionButton>,
 
+    // Local-agent persona picker (Claude-Code-style `.claude/agents/*.md`).
+    // Empty when no agents are discovered; rendered as a dropdown showing
+    // the active agent's display name.
+    local_agent_dropdown:
+        ViewHandle<crate::view_components::dropdown::Dropdown<AgentInputFooterAction>>,
+
     // CLI agent voice input state (self-contained, bypasses editor voice flow).
     #[cfg(feature = "voice_input")]
     cli_voice_input_state: CLIVoiceInputState,
@@ -741,6 +747,16 @@ impl AgentInputFooter {
             None
         };
 
+        let local_agent_dropdown = ctx.add_typed_action_view(|ctx| {
+            let mut dropdown = crate::view_components::dropdown::Dropdown::new(ctx);
+            dropdown.set_style(
+                crate::view_components::dropdown::DropdownStyle::Naked,
+                ctx,
+            );
+            dropdown.set_top_bar_max_width(180.);
+            dropdown
+        });
+
         let mut me = Self {
             terminal_view_id,
             ambient_agent_view_model,
@@ -783,13 +799,51 @@ impl AgentInputFooter {
                     })
             }),
             v2_model_selector,
+            local_agent_dropdown,
         };
         me.sync_fast_forward_button(ctx);
         me.sync_remote_control_button(ctx);
         me.update_context_window_button(ctx);
         me.update_display_chips(&prompt, ctx);
         me.update_ftu_callout_render_state(ctx);
+        me.refresh_local_agent_dropdown(ctx);
         me
+    }
+
+    /// Repopulate the local-agent dropdown's items based on currently
+    /// discovered agents and the active agent in settings. Called at startup
+    /// and after the user picks a new agent.
+    fn refresh_local_agent_dropdown(&mut self, ctx: &mut warpui::ViewContext<Self>) {
+        use crate::view_components::dropdown::DropdownItem;
+
+        let cwd = std::env::current_dir().ok();
+        let agents = crate::ai::agent::api::local_agents::discover_agents(cwd.as_deref());
+        let active = crate::settings::LocalAgentSettings::as_ref(ctx)
+            .active_agent
+            .value()
+            .clone();
+
+        let mut items = vec![DropdownItem::new(
+            "No agent".to_string(),
+            AgentInputFooterAction::SelectLocalAgent { id: String::new() },
+        )];
+        let mut selected_index = 0usize;
+        for (i, agent) in agents.iter().enumerate() {
+            items.push(DropdownItem::new(
+                agent.name.clone(),
+                AgentInputFooterAction::SelectLocalAgent {
+                    id: agent.id.clone(),
+                },
+            ));
+            if agent.id == active {
+                selected_index = i + 1;
+            }
+        }
+
+        self.local_agent_dropdown.update(ctx, |dropdown, ctx| {
+            dropdown.set_items(items, ctx);
+            dropdown.set_selected_by_index(selected_index, ctx);
+        });
     }
 
     pub fn set_current_repo_path(
@@ -1365,7 +1419,8 @@ impl AgentInputFooter {
             AgentToolbarItemKind::ModelSelector
             | AgentToolbarItemKind::NLDToggle
             | AgentToolbarItemKind::ContextWindowUsage
-            | AgentToolbarItemKind::FastForwardToggle => None,
+            | AgentToolbarItemKind::FastForwardToggle
+            | AgentToolbarItemKind::LocalAgentSelector => None,
         }
     }
 
@@ -1950,6 +2005,11 @@ impl AgentInputFooter {
             AgentToolbarItemKind::FastForwardToggle => FeatureFlag::FastForwardAutoexecuteButton
                 .is_enabled()
                 .then(|| ChildView::new(&self.fast_forward_button).finish()),
+            AgentToolbarItemKind::LocalAgentSelector => {
+                // Only render the picker when the local agent backend is on.
+                let enabled = *crate::settings::LocalAgentSettings::as_ref(app).enabled;
+                enabled.then(|| ChildView::new(&self.local_agent_dropdown).finish())
+            }
             // Handled by the available_in() guard above; included for exhaustiveness.
             AgentToolbarItemKind::FileExplorer
             | AgentToolbarItemKind::RichInput
@@ -2216,6 +2276,12 @@ pub enum AgentInputFooterAction {
     ShowContextMenu {
         position: Vector2F,
     },
+    /// Selected an agent definition from the local-agent dropdown.
+    /// `id` is the agent's filename-stem id (e.g. `coralogix/integrations-devops-engineer`).
+    /// Empty string means "no agent" (clears the selection).
+    SelectLocalAgent {
+        id: String,
+    },
 }
 
 impl TypedActionView for AgentInputFooter {
@@ -2413,6 +2479,25 @@ impl TypedActionView for AgentInputFooter {
                 ctx.emit(AgentInputFooterEvent::ShowContextMenu {
                     position: *position,
                 });
+            }
+            AgentInputFooterAction::SelectLocalAgent { id } => {
+                // Persist the selection. The dropdown widget already updated
+                // its own selected_index when the user clicked the menu item,
+                // so we deliberately do NOT call `set_items` here — doing so
+                // synchronously while the dropdown is still processing the
+                // click event causes a crash. External settings.toml edits
+                // are picked up the next time the footer is constructed.
+                let new_value = id.clone();
+                crate::settings::LocalAgentSettings::handle(ctx).update(
+                    ctx,
+                    |settings, ctx| {
+                        if let Err(e) = settings.active_agent.set_value(new_value, ctx) {
+                            log::warn!(
+                                "local_agent: failed to persist selected agent: {e}"
+                            );
+                        }
+                    },
+                );
             }
         }
     }

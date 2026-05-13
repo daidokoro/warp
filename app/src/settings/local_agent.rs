@@ -65,4 +65,17 @@ define_settings_group!(LocalAgentSettings, settings: [
         toml_path: "agents.warp_agent.local_agent.gemini_api_key",
         description: "Gemini API key (used when provider = \"gemini\").",
     },
+    // Active agent definition id (filename stem within
+    // `.claude/agents/`, e.g. `coralogix/integrations-devops-engineer`).
+    // When set, the bridge prepends the agent's body to the system prompt
+    // for fresh conversations. Empty = no agent persona applied.
+    active_agent: LocalAgentActiveAgent {
+        type: String,
+        default: String::new(),
+        supported_platforms: SupportedPlatforms::ALL,
+        sync_to_cloud: SyncToCloud::Globally(RespectUserSyncSetting::No),
+        private: false,
+        toml_path: "agents.warp_agent.local_agent.active_agent",
+        description: "Active agent definition id (relative path under .claude/agents, without .md).",
+    },
 ]);

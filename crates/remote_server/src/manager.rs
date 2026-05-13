@@ -136,12 +136,17 @@ impl RemoteServerErrorKind {
 ///   string): treat as compatible. This preserves the `cargo run` +
 ///   `script/deploy_remote_server` dev loop, where neither side reports a
 ///   release tag.
+/// - Client unknown but server reports a tag: treat as compatible too.
+///   Local OSS builds bundle without `GIT_RELEASE_TAG` set, so the client
+///   has no version to compare against. We can't make a meaningful check —
+///   trusting the server is better than refusing the connection (which
+///   cascades into channel-open failures from repeated probe retries).
 #[cfg(not(target_family = "wasm"))]
 fn version_is_compatible(client: Option<&str>, server: &str) -> bool {
     match (client, server.is_empty()) {
         (Some(c), false) => c == server,
-        (None, true) => true,
-        (Some(_), true) | (None, false) => false,
+        (None, _) => true,
+        (Some(_), true) => false,
     }
 }
 

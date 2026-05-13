@@ -68,6 +68,11 @@ pub enum AgentToolbarItemKind {
 
     // Agent view only – shows fast-forward (auto-approve) toggle in the footer
     FastForwardToggle,
+
+    // Agent view only – local agent persona picker (Claude-Code-style
+    // `.claude/agents/*.md` files). Renders as a dropdown next to the
+    // model selector.
+    LocalAgentSelector,
 }
 
 impl AgentToolbarItemKind {
@@ -79,7 +84,8 @@ impl AgentToolbarItemKind {
             Self::ModelSelector
             | Self::NLDToggle
             | Self::ContextWindowUsage
-            | Self::FastForwardToggle => ToolbarAvailability::AgentViewOnly,
+            | Self::FastForwardToggle
+            | Self::LocalAgentSelector => ToolbarAvailability::AgentViewOnly,
             Self::FileExplorer | Self::RichInput | Self::Settings => {
                 ToolbarAvailability::CLIAgentOnly
             }
@@ -103,7 +109,8 @@ impl AgentToolbarItemKind {
             | Self::NLDToggle
             | Self::ContextWindowUsage
             | Self::RichInput
-            | Self::VoiceInput => true,
+            | Self::VoiceInput
+            | Self::LocalAgentSelector => true,
         }
     }
 
@@ -120,6 +127,7 @@ impl AgentToolbarItemKind {
             Self::ShareSession => "/remote-control",
             Self::Settings => "Settings",
             Self::FastForwardToggle => "Fast Forward",
+            Self::LocalAgentSelector => "Local Agent",
         }
     }
 
@@ -136,6 +144,7 @@ impl AgentToolbarItemKind {
             Self::ShareSession => Some(Icon::Phone01),
             Self::Settings => Some(Icon::Settings),
             Self::FastForwardToggle => Some(Icon::FastForward),
+            Self::LocalAgentSelector => Some(Icon::Oz),
         }
     }
 
@@ -170,6 +179,7 @@ impl AgentToolbarItemKind {
         let mut items = vec![
             Self::ContextChip(ContextChipKind::AgentPlanAndTodoList),
             Self::ContextWindowUsage,
+            Self::LocalAgentSelector,
             Self::ModelSelector,
         ];
         if FeatureFlag::CreatingSharedSessions.is_enabled()
@@ -194,6 +204,7 @@ impl AgentToolbarItemKind {
             Self::VoiceInput,
             Self::FileAttach,
             Self::ContextWindowUsage,
+            Self::LocalAgentSelector,
         ]);
         if FeatureFlag::FastForwardAutoexecuteButton.is_enabled() {
             items.push(Self::FastForwardToggle);

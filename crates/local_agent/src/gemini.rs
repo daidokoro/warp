@@ -82,7 +82,13 @@ pub struct GeminiClient {
 
 impl GeminiClient {
     pub fn new(config: GeminiConfig) -> Result<Self, LocalAgentError> {
-        let http = reqwest::Client::builder().build()?;
+        // Sensible timeouts so a slow / hung Google endpoint doesn't pin the
+        // agent stream indefinitely. The streaming connection itself is held
+        // open well past `timeout`; we only cap connect + read-of-first-byte.
+        let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .read_timeout(std::time::Duration::from_secs(60))
+            .build()?;
         Ok(Self { config, http })
     }
 
@@ -344,13 +350,40 @@ fn build_request_body(messages: &[ChatMessage], tools: &[ToolDef]) -> serde_json
                 serde_json::json!({
                     "name": t.function.name,
                     "description": t.function.description,
-                    "parameters": t.function.parameters,
+                    "parameters": sanitize_for_gemini(&t.function.parameters),
                 })
             })
             .collect();
         body["tools"] = serde_json::json!([{ "functionDeclarations": function_declarations }]);
     }
     body
+}
+
+/// Strip JSON Schema fields Gemini's function-declaration subset doesn't
+/// accept. MCP servers routinely emit `$schema`, `additionalProperties`,
+/// `$defs`, and other meta-fields that cause Gemini to 400 the request with
+/// `INVALID_ARGUMENT: Unknown name "..." at 'tools[0].function_declarations'`.
+/// Recurses into nested objects and arrays.
+fn sanitize_for_gemini(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if matches!(
+                    k.as_str(),
+                    "$schema" | "additionalProperties" | "$defs" | "$ref" | "$id" | "definitions"
+                ) {
+                    continue;
+                }
+                out.insert(k.clone(), sanitize_for_gemini(v));
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(sanitize_for_gemini).collect())
+        }
+        other => other.clone(),
+    }
 }
 
 /// Tool result content from the bridge is a stringified payload (often plain
@@ -577,6 +610,36 @@ mod tests {
         let parts = body["contents"][0]["parts"].as_array().unwrap();
         assert!(parts[0].get("functionResponse").is_some());
         assert_eq!(parts[0]["functionResponse"]["name"], "search");
+    }
+
+    #[test]
+    fn sanitize_strips_unsupported_schema_fields() {
+        let input = serde_json::json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "filter": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "properties": {
+                        "name": { "type": "string" }
+                    }
+                }
+            }
+        });
+        let cleaned = sanitize_for_gemini(&input);
+        assert!(cleaned.get("$schema").is_none());
+        assert!(cleaned.get("additionalProperties").is_none());
+        assert!(cleaned["properties"]["filter"]
+            .get("additionalProperties")
+            .is_none());
+        // Innocent fields survive.
+        assert_eq!(cleaned["type"], "object");
+        assert_eq!(
+            cleaned["properties"]["filter"]["properties"]["name"]["type"],
+            "string"
+        );
     }
 
     #[test]

@@ -34,6 +34,7 @@ struct LocalAgentFileConfig {
     model: Option<String>,
     base_url: Option<String>,
     gemini_api_key: Option<String>,
+    active_agent: Option<String>,
 }
 
 fn local_agent_config_path() -> std::path::PathBuf {
@@ -98,11 +99,17 @@ fn load_from_warp_settings() -> Option<LocalAgentBridgeConfig> {
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .filter(|s| !s.trim().is_empty());
+    let active_agent = stanza
+        .get("active_agent")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_default();
     Some(LocalAgentBridgeConfig {
         provider,
         model,
         base_url,
         api_key,
+        active_agent,
     })
 }
 
@@ -160,6 +167,7 @@ fn load_local_agent_config() -> Option<LocalAgentBridgeConfig> {
                 model: model.to_string(),
                 base_url,
                 api_key: None,
+                active_agent: String::new(),
             });
         }
     }
@@ -208,6 +216,7 @@ fn load_local_agent_config() -> Option<LocalAgentBridgeConfig> {
         model,
         base_url: parsed.base_url,
         api_key: parsed.gemini_api_key.filter(|s| !s.trim().is_empty()),
+        active_agent: parsed.active_agent.unwrap_or_default(),
     })
 }
 
